@@ -69,7 +69,8 @@ with st.sidebar:
     live_connected = True
     error_feed_msg = None
     is_crypto = "Criptoactivos" in market_segment
-    calendar_days = 365.0
+    # Acciones/ETFs: 252 sesiones hábiles. Cripto: 365 días (mercado 24/7).
+    calendar_days = 365.0 if is_crypto else 252.0
 
     # ------------------------------------------------------
     # FLUJO A: ACCIONES Y ETFs EN VIVO (YAHOO FINANCE)
@@ -197,9 +198,25 @@ with st.sidebar:
             live_connected = False
             error_feed_msg = str(exc)
 
-    # Modo Contingencia si el entorno no tiene salida a internet
+    # Modo Contingencia si el proveedor de datos no responde desde este entorno
     if not live_connected:
-        st.warning(f"Modo Contingencia activado ({error_feed_msg}). Ajusta los valores manualmente.")
+        if is_crypto:
+            cause_hint = (
+                "Deribit restringe el acceso desde Estados Unidos y Streamlit Cloud aloja las apps "
+                "en EE.UU., por lo que el libro de opciones no es alcanzable desde aquí."
+            )
+        else:
+            cause_hint = (
+                "Yahoo Finance bloqueó el endpoint de vencimientos de opciones desde la IP compartida "
+                "de Streamlit Cloud (los precios de la acción sí pueden estar disponibles). "
+                "Verifica que `requirements.txt` use `yfinance>=1.7.0` y `curl_cffi>=0.17`."
+            )
+        st.warning(
+            f"**Modo demostración activado.** {cause_hint} "
+            "Ajusta los valores manualmente o actualiza la cotización tras cambiar las dependencias."
+        )
+        with st.expander("Detalle técnico del error", expanded=False):
+            st.code(error_feed_msg or "Sin mensaje del proveedor", language="text")
         snap = get_fallback_snapshot("crypto" if is_crypto else "equity")
         asset_title = snap["symbol"]
         S0 = st.number_input("Precio Spot S₀ ($)", min_value=1.0, value=float(snap["spot"]))

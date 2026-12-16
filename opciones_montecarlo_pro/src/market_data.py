@@ -1,4 +1,5 @@
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+import time
 import numpy as np
 import pandas as pd
 import requests
@@ -8,17 +9,109 @@ import yfinance as yf
 
 DERIBIT_BASE_URL = "https://www.deribit.com/api/v2/public"
 
+# Las cotizaciones de opciones cambian poco en el día; un TTL mayor evita
+# castigar el límite de peticiones de Yahoo desde IPs compartidas (Streamlit Cloud).
+DATA_TTL = 600
 
-@st.cache_data(ttl=180, show_spinner=False)
+
+def _describe_provider_error(provider: str, exc: Exception) -> str:
+    """Convierte una excepción de red en un mensaje accionable para el usuario."""
+    text = str(exc)
+    lowered = text.lower()
+    kind = type(exc).__name__
+
+    if "429" in lowered or "too many requests" in lowered or "ratelimit" in kind.lower():
+        reason = "HTTP 429 (demasiadas peticiones) desde la IP compartida del servidor"
+    elif "401" in lowered or "unauthorized" in lowered or "crumb" in lowered or "invalid crumb" in lowered:
+        reason = "HTTP 401 (sesión/crumb rechazado) desde la IP compartida del servidor"
+    elif "403" in lowered or "forbidden" in lowered:
+        reason = "HTTP 403 (acceso prohibido) desde la IP del servidor"
+    elif "timed out" in lowered or "timeout" in lowered or "connection" in lowered:
+        reason = "tiempo de espera / conexión agotada"
+    else:
+        reason = text
+
+    return f"{provider}: {reason} [{kind}]"
+
+
+def _get_expirations_with_retry(symbol: str, attempts: int = 3):
+    """
+    Obtiene los vencimientos reintentando con un Ticker nuevo en cada intento.
+    Un Ticker fresco renueva cookies/crumb de Yahoo, que es justo lo que falla
+    cuando la app corre en Streamlit Cloud (IP compartida en Estados Unidos).
+    """
+    tk = yf.Ticker(symbol)
+    for attempt in range(attempts):
+        try:
+            tk = yf.Ticker(symbol)
+            expirations = list(tk.options or [])
+            if expirations:
+                return expirations, tk
+        except Exception:
+            pass
+        if attempt < attempts - 1:
+            time.sleep(0.6 * (attempt + 1))
+    return [], tk
+
+
+def _discover_expirations_from_option_chain(
+    symbol: str, weeks: int = 12, max_found: int = 5, max_seconds: float = 20.0
+):
+    """
+    Respaldo cuando `Ticker.options` devuelve vacío: prueba los próximos viernes
+    directamente con `option_chain`, que usa otro endpoint de Yahoo y a menudo
+    sigue respondiendo aunque el listado de vencimientos esté bloqueado.
+
+    Se limita el número de intentos y el tiempo total para no bloquear la app
+    cuando el proveedor está caído o limitando la IP.
+    """
+    tk = yf.Ticker(symbol)
+    today = datetime.now(timezone.utc).date()
+    candidates = []
+    day = today
+    while len(candidates) < weeks:
+        if day.weekday() == 4:  # Viernes: vencimiento estándar de opciones EE.UU.
+            candidates.append(day.isoformat())
+        day += timedelta(days=1)
+
+    found = []
+    deadline = time.monotonic() + max_seconds
+    for expiration in candidates:
+        if time.monotonic() > deadline:
+            break
+        try:
+            chain = tk.option_chain(expiration)
+            if (chain.calls is not None and not chain.calls.empty) or (
+                chain.puts is not None and not chain.puts.empty
+            ):
+                found.append(expiration)
+        except Exception:
+            continue
+        if len(found) >= max_found:
+            break
+    return found
+
+
+@st.cache_data(ttl=DATA_TTL, show_spinner=False)
 def fetch_equity_spot_and_expirations(ticker_symbol: str):
     """
     Obtiene el precio spot actual, volatilidad histórica anualizada (252 días),
     rendimiento por dividendos y fechas de vencimiento disponibles en Yahoo Finance.
+
+    Los precios y los vencimientos se consultan por separado: en Streamlit Cloud
+    el endpoint de precios suele funcionar aunque el de opciones esté limitado.
     """
     symbol = ticker_symbol.strip().upper()
     tk = yf.Ticker(symbol)
 
-    hist = tk.history(period="1y", auto_adjust=True)
+    # 1. Precio e histórico (endpoint /v8/chart, normalmente accesible)
+    try:
+        hist = tk.history(period="1y", auto_adjust=True)
+    except Exception as exc:
+        raise ConnectionError(
+            _describe_provider_error(f"Yahoo Finance no devolvió precios para '{symbol}'", exc)
+        ) from exc
+
     if hist is None or hist.empty:
         raise ValueError(f"No se encontraron datos de mercado en Yahoo Finance para '{symbol}'.")
 
@@ -26,6 +119,7 @@ def fetch_equity_spot_and_expirations(ticker_symbol: str):
     log_rets = np.log(hist["Close"] / hist["Close"].shift(1)).dropna()
     hv_annual = float(log_rets.std() * np.sqrt(252)) if len(log_rets) > 10 else 0.25
 
+    # 2. Dividendos / nombre (información complementaria, nunca bloquea la app)
     div_yield = 0.0
     try:
         info = tk.info or {}
@@ -38,9 +132,18 @@ def fetch_equity_spot_and_expirations(ticker_symbol: str):
     except Exception:
         company_name = symbol
 
-    expirations = list(tk.options) if tk.options else []
+    # 3. Vencimientos: reintentos con sesión fresca y respaldo por viernes
+    expirations, _ = _get_expirations_with_retry(symbol)
     if not expirations:
-        raise ValueError(f"El activo '{symbol}' no posee cadena de opciones listada actualmente.")
+        expirations = _discover_expirations_from_option_chain(symbol)
+
+    if not expirations:
+        raise ConnectionError(
+            f"Yahoo Finance devolvió el precio de '{symbol}' pero bloqueó el endpoint de "
+            "vencimientos de opciones (habitual en Streamlit Cloud, IP compartida en EE.UU.). "
+            "Verifica que requirements.txt use yfinance>=1.7.0 y curl_cffi>=0.17, o usa el "
+            "modo contingencia con datos manuales."
+        )
 
     return {
         "symbol": symbol,
@@ -53,15 +156,29 @@ def fetch_equity_spot_and_expirations(ticker_symbol: str):
     }
 
 
-@st.cache_data(ttl=180, show_spinner=False)
+def _fetch_option_chain_with_retry(symbol: str, expiration: str, attempts: int = 3):
+    """Descarga la cadena reintentando con sesiones nuevas si Yahoo limita la IP."""
+    last_exc = None
+    for attempt in range(attempts):
+        try:
+            return yf.Ticker(symbol).option_chain(expiration)
+        except Exception as exc:
+            last_exc = exc
+        if attempt < attempts - 1:
+            time.sleep(0.6 * (attempt + 1))
+    raise ConnectionError(
+        _describe_provider_error(f"Yahoo Finance no devolvió la cadena de '{symbol}'", last_exc)
+    )
+
+
+@st.cache_data(ttl=DATA_TTL, show_spinner=False)
 def fetch_equity_option_chain(ticker_symbol: str, expiration: str, option_type: str = "call"):
     """Descarga y limpia la cadena de opciones real para una fecha de vencimiento en Yahoo Finance."""
     symbol = ticker_symbol.strip().upper()
-    tk = yf.Ticker(symbol)
-    chain = tk.option_chain(expiration)
+    chain = _fetch_option_chain_with_retry(symbol, expiration)
     df_raw = chain.calls.copy() if option_type.lower() == "call" else chain.puts.copy()
 
-    if df_raw.empty:
+    if df_raw is None or df_raw.empty:
         raise ValueError("Cadena de opciones vacía para el vencimiento seleccionado.")
 
     for col in ["bid", "ask", "lastPrice", "impliedVolatility", "volume", "openInterest"]:
@@ -103,6 +220,11 @@ def fetch_equity_option_chain(ticker_symbol: str, expiration: str, option_type: 
     )
     df_clean = df_clean[df_clean["market_price"] > 0].sort_values("strike").reset_index(drop=True)
 
+    if df_clean.empty:
+        raise ValueError(
+            "La cadena existe pero ningún strike tiene precio de mercado válido en este vencimiento."
+        )
+
     return df_clean, days_to_exp, T_years
 
 
@@ -113,6 +235,9 @@ def fetch_crypto_deribit_data(currency: str = "BTC"):
       - Índice Spot USD en vivo (btc_usd / eth_usd)
       - Volatilidad histórica anualizada (365 días, mercado 24/7)
       - Libro completo de opciones activas convertido a USD y moneda nativa
+
+    Nota: Deribit prohíbe el acceso desde Estados Unidos; Streamlit Community Cloud
+    aloja todas las apps en EE.UU., por lo que este feed suele caer en contingencia.
     """
     curr = currency.strip().upper()
     index_name = f"{curr.lower()}_usd"
@@ -120,13 +245,24 @@ def fetch_crypto_deribit_data(currency: str = "BTC"):
     headers = {"User-Agent": "QuantOptionsExecutiveSuite/2.0"}
 
     # 1. Precio Spot Index
-    r_idx = requests.get(
-        f"{DERIBIT_BASE_URL}/get_index_price",
-        params={"index_name": index_name},
-        headers=headers,
-        timeout=10,
-    )
-    r_idx.raise_for_status()
+    try:
+        r_idx = requests.get(
+            f"{DERIBIT_BASE_URL}/get_index_price",
+            params={"index_name": index_name},
+            headers=headers,
+            timeout=15,
+        )
+        r_idx.raise_for_status()
+    except requests.exceptions.HTTPError as exc:
+        if exc.response is not None and exc.response.status_code == 403:
+            raise ConnectionError(
+                "Deribit bloquea el acceso desde Estados Unidos y Streamlit Cloud corre en EE.UU. "
+                "El feed de criptomonedas no está disponible en este despliegue."
+            ) from exc
+        raise ConnectionError(_describe_provider_error("Deribit (spot)", exc)) from exc
+    except requests.exceptions.RequestException as exc:
+        raise ConnectionError(_describe_provider_error("Deribit (spot)", exc)) from exc
+
     spot_usd = float(r_idx.json()["result"]["index_price"])
 
     # 2. Volatilidad Histórica (365 días) desde Deribit
@@ -136,7 +272,7 @@ def fetch_crypto_deribit_data(currency: str = "BTC"):
             f"{DERIBIT_BASE_URL}/get_historical_volatility",
             params={"currency": curr},
             headers=headers,
-            timeout=8,
+            timeout=10,
         )
         if r_hv.ok:
             hv_series = r_hv.json().get("result", [])
@@ -146,13 +282,24 @@ def fetch_crypto_deribit_data(currency: str = "BTC"):
         pass
 
     # 3. Cadena completa de opciones cotizadas en Deribit
-    r_book = requests.get(
-        f"{DERIBIT_BASE_URL}/get_book_summary_by_currency",
-        params={"currency": curr, "kind": "option"},
-        headers=headers,
-        timeout=12,
-    )
-    r_book.raise_for_status()
+    try:
+        r_book = requests.get(
+            f"{DERIBIT_BASE_URL}/get_book_summary_by_currency",
+            params={"currency": curr, "kind": "option"},
+            headers=headers,
+            timeout=15,
+        )
+        r_book.raise_for_status()
+    except requests.exceptions.HTTPError as exc:
+        if exc.response is not None and exc.response.status_code == 403:
+            raise ConnectionError(
+                "Deribit bloquea el acceso desde Estados Unidos y Streamlit Cloud corre en EE.UU. "
+                "El feed de criptomonedas no está disponible en este despliegue."
+            ) from exc
+        raise ConnectionError(_describe_provider_error("Deribit (libro de opciones)", exc)) from exc
+    except requests.exceptions.RequestException as exc:
+        raise ConnectionError(_describe_provider_error("Deribit (libro de opciones)", exc)) from exc
+
     summaries = r_book.json().get("result", [])
 
     records = []
