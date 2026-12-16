@@ -20,21 +20,27 @@ CORPORATE_SURFACE_SCALE = [
 
 def _apply_corporate_layout(fig, height=440, title=None):
     fig.update_layout(
-        title=dict(text=title, font=dict(size=15, color=NAVY)) if title else None,
+        title=(
+            dict(text=title, font=dict(size=15, color=NAVY), y=0.98, x=0.02, xanchor="left")
+            if title
+            else None
+        ),
         height=height,
         paper_bgcolor="#FFFFFF",
         plot_bgcolor="#FAFCFF",
         font=dict(family="Inter, Segoe UI, sans-serif", color="#1E293B", size=12),
-        margin=dict(l=45, r=30, t=50 if title else 25, b=45),
+        margin=dict(l=58, r=35, t=78 if title else 30, b=58),
         xaxis=dict(gridcolor=GRID_COLOR, zerolinecolor=GRID_COLOR),
         yaxis=dict(gridcolor=GRID_COLOR, zerolinecolor=GRID_COLOR),
         legend=dict(
             orientation="h",
             yanchor="bottom",
-            y=1.02,
+            y=1.09,
             xanchor="left",
             x=0.0,
-            bgcolor="rgba(255,255,255,0.85)",
+            bgcolor="rgba(255,255,255,0.94)",
+            bordercolor=GRID_COLOR,
+            borderwidth=1,
         ),
     )
     return fig
@@ -342,13 +348,41 @@ def build_terminal_distribution_chart(ST, K, breakeven, option_type="call"):
             opacity=0.82,
         )
     )
-    fig.add_vline(x=K, line_width=2.2, line_dash="dash", line_color=CRIMSON, annotation_text=f"Strike ${K:,.1f}")
+    # Etiquetas en alturas distintas y con fondo opaco: aunque Strike y Break-Even
+    # estén muy cerca, los textos nunca se cruzan.
+    fig.add_vline(
+        x=K,
+        line_width=2.2,
+        line_dash="dash",
+        line_color=CRIMSON,
+        annotation=dict(
+            text=f"Strike ${K:,.1f}",
+            xanchor="right",
+            yanchor="bottom",
+            y=0.93,
+            font=dict(size=11, color=CRIMSON),
+            bgcolor="rgba(255,255,255,0.95)",
+            bordercolor=CRIMSON,
+            borderwidth=1,
+            borderpad=4,
+        ),
+    )
     fig.add_vline(
         x=breakeven,
         line_width=2,
         line_dash="dot",
         line_color=NAVY,
-        annotation_text=f"Break-Even ${breakeven:,.1f}",
+        annotation=dict(
+            text=f"Break-Even ${breakeven:,.1f}",
+            xanchor="left",
+            yanchor="top",
+            y=0.74,
+            font=dict(size=11, color=NAVY),
+            bgcolor="rgba(255,255,255,0.95)",
+            bordercolor=NAVY,
+            borderwidth=1,
+            borderpad=4,
+        ),
     )
 
     fig.update_layout(barmode="overlay")
@@ -396,12 +430,24 @@ def build_convergence_chart(disc_payoffs, bs_exact, market_price, option_type="c
         )
     )
 
+    # Referencias en extremos opuestos y con recuadro blanco para que no se
+    # superpongan con la curva de convergencia ni entre sí.
     fig.add_hline(
         y=bs_exact,
         line_dash="dash",
         line_color=GOLD,
         line_width=2,
-        annotation_text=f"Black-Scholes Exacto (${bs_exact:,.2f})",
+        annotation=dict(
+            text=f"Black-Scholes (${bs_exact:,.2f})",
+            x=0.01,
+            xanchor="left",
+            yanchor="bottom",
+            font=dict(size=11, color="#8A6A0B"),
+            bgcolor="rgba(255,255,255,0.95)",
+            bordercolor=GOLD,
+            borderwidth=1,
+            borderpad=4,
+        ),
     )
 
     if market_price is not None and market_price > 0:
@@ -410,11 +456,42 @@ def build_convergence_chart(disc_payoffs, bs_exact, market_price, option_type="c
             line_dash="dot",
             line_color=CRIMSON,
             line_width=2,
-            annotation_text=f"Mercado (${market_price:,.2f})",
-            annotation_position="bottom right",
+            annotation=dict(
+                text=f"Mercado (${market_price:,.2f})",
+                x=0.99,
+                xanchor="right",
+                yanchor="top",
+                font=dict(size=11, color=CRIMSON),
+                bgcolor="rgba(255,255,255,0.95)",
+                bordercolor=CRIMSON,
+                borderwidth=1,
+                borderpad=4,
+            ),
         )
 
-    _apply_corporate_layout(fig, height=410, title="Convergencia Estocástica e Intervalo de Confianza (95%)")
-    fig.update_xaxes(title_text="Número de Escenarios Simulados (M - escala log)", type="log")
+    _apply_corporate_layout(
+        fig, height=410, title="Convergencia Estocástica e Intervalo de Confianza (95%)"
+    )
+
+    # Ticks explícitos: el eje log automático mostraba "2", "5" en vez de 200, 500.
+    tick_values = [100, 500, 1000, 5000, 10000, 50000, 100000, 250000]
+    tick_labels = ["100", "500", "1k", "5k", "10k", "50k", "100k", "250k"]
+    pairs = [
+        (value, label)
+        for value, label in zip(tick_values, tick_labels)
+        if 60 <= value <= M
+    ]
+    if not pairs:
+        pairs = [(60, "60"), (M, f"{M:,}")]
+
+    fig.update_xaxes(
+        title_text="Número de Escenarios Simulados (M - escala log)",
+        type="log",
+        tickmode="array",
+        tickvals=[value for value, _ in pairs],
+        ticktext=[label for _, label in pairs],
+        range=[np.log10(60), np.log10(M * 1.05)],
+        gridcolor=GRID_COLOR,
+    )
     fig.update_yaxes(title_text="Valor Estimado de la Opción ($)")
     return fig
