@@ -8,6 +8,17 @@ import yfinance as yf
 
 
 DERIBIT_BASE_URL = "https://www.deribit.com/api/v2/public"
+NASDAQ_CHAIN_URL = "https://api.nasdaq.com/api/quote/{symbol}/option-chain"
+MMFLOW_CHAIN_URL = "https://mmflow.ai/api/v1/options/chain"
+
+BROWSER_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+    "Referer": "https://www.nasdaq.com/",
+}
 
 # Las cotizaciones de opciones cambian poco en el día; un TTL mayor evita
 # castigar el límite de peticiones de Yahoo desde IPs compartidas (Streamlit Cloud).
@@ -32,6 +43,136 @@ def _describe_provider_error(provider: str, exc: Exception) -> str:
         reason = text
 
     return f"{provider}: {reason} [{kind}]"
+
+
+def _safe_number(value) -> float:
+    """Convierte valores de las APIs ('--', '$1,234.5', None) a float."""
+    if value is None:
+        return 0.0
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).replace("$", "").replace(",", "").strip()
+    if text in ("", "--", "N/A", "null"):
+        return 0.0
+    try:
+        return float(text)
+    except ValueError:
+        return 0.0
+
+
+def _nasdaq_chain_rows(symbol: str):
+    """
+    Cadena completa desde la API pública de Nasdaq (sin API key).
+    Nasdaq aloja sus servidores en EE.UU., por lo que responde desde
+    Streamlit Cloud incluso cuando Yahoo bloquea su IP compartida.
+    Prueba 'stocks' y 'etf' porque el parámetro assetclass es obligatorio.
+    """
+    last_exc = None
+    for asset_class in ("stocks", "etf"):
+        try:
+            resp = requests.get(
+                NASDAQ_CHAIN_URL.format(symbol=symbol),
+                params={"assetclass": asset_class, "limit": 10000},
+                headers=BROWSER_HEADERS,
+                timeout=25,
+            )
+            resp.raise_for_status()
+            payload = resp.json() or {}
+            data = payload.get("data") or {}
+            rows = (data.get("table") or {}).get("rows") or []
+            # No filtrar aquí: las filas cabecera (sin strike) traen la fecha completa
+            # del vencimiento y son necesarias para construir el listado.
+            if rows:
+                return rows
+        except Exception as exc:
+            last_exc = exc
+    if last_exc is not None:
+        raise ConnectionError(_describe_provider_error("Nasdaq (cadena de opciones)", last_exc))
+    return []
+
+
+def _nasdaq_row_expiration(row, today):
+    """Fecha ISO del vencimiento de una fila de Nasdaq (fecha completa o corta)."""
+    label = row.get("expirygroup")
+    if label:
+        try:
+            return datetime.strptime(label, "%B %d, %Y").date().isoformat()
+        except (ValueError, TypeError):
+            pass
+
+    short = row.get("expiryDate")
+    if short:
+        try:
+            parsed = datetime.strptime(short, "%b %d").replace(year=today.year).date()
+            if parsed < today:
+                parsed = parsed.replace(year=today.year + 1)
+            return parsed.isoformat()
+        except (ValueError, TypeError):
+            pass
+    return None
+
+
+def _nasdaq_expirations(rows):
+    """Extrae los vencimientos únicos de las filas de Nasdaq."""
+    today = datetime.now(timezone.utc).date()
+    expirations = []
+    for row in rows:
+        expiration = _nasdaq_row_expiration(row, today)
+        if expiration:
+            expirations.append(expiration)
+    return sorted(set(expirations))
+
+
+def _nasdaq_chain_dataframe(rows, expiration, option_type, spot_hint=None, div_yield_hint=0.0):
+    """Convierte las filas de Nasdaq al esquema usado por la app."""
+    from src.pricing_models import implied_volatility_from_price
+
+    is_call = option_type.lower() == "call"
+    prefix = "c_" if is_call else "p_"
+    spot = float(spot_hint or 0.0)
+    today = datetime.now(timezone.utc).date()
+    exp_date = datetime.strptime(expiration, "%Y-%m-%d").date()
+    T = max((exp_date - today).days, 1) / 365.0
+
+    records = []
+    for row in rows:
+        if _nasdaq_row_expiration(row, today) != expiration:
+            continue
+
+        strike = _safe_number(row.get("strike"))
+        bid = _safe_number(row.get(f"{prefix}Bid"))
+        ask = _safe_number(row.get(f"{prefix}Ask"))
+        last = _safe_number(row.get(f"{prefix}Last"))
+        volume = _safe_number(row.get(f"{prefix}Volume"))
+        open_interest = _safe_number(row.get(f"{prefix}Openinterest"))
+
+        market_price = 0.5 * (bid + ask) if bid > 0 and ask > 0 else last
+        if market_price <= 0:
+            continue
+
+        iv = 0.0
+        if spot > 0:
+            iv = implied_volatility_from_price(
+                market_price, spot, strike, T, 0.0435, q=div_yield_hint, option_type=option_type
+            )
+
+        records.append(
+            {
+                "contractSymbol": row.get("drillDownURL", "").rsplit("/", 1)[-1].upper()
+                or f"NASDAQ-{expiration}-{option_type.upper()}-{int(strike)}",
+                "strike": strike,
+                "bid": bid,
+                "ask": ask,
+                "last": last,
+                "market_price": market_price,
+                "iv": iv,
+                "volume": int(volume),
+                "open_interest": int(open_interest),
+                "spread_pct": ((ask - bid) / market_price * 100.0) if bid > 0 and ask > 0 else 0.0,
+            }
+        )
+
+    return pd.DataFrame(records).sort_values("strike").reset_index(drop=True)
 
 
 def _get_expirations_with_retry(symbol: str, attempts: int = 3):
@@ -132,17 +273,21 @@ def fetch_equity_spot_and_expirations(ticker_symbol: str):
     except Exception:
         company_name = symbol
 
-    # 3. Vencimientos: reintentos con sesión fresca y respaldo por viernes
+    # 3. Vencimientos: Yahoo con sesión fresca -> viernes -> Nasdaq (real, sin key)
     expirations, _ = _get_expirations_with_retry(symbol)
     if not expirations:
         expirations = _discover_expirations_from_option_chain(symbol)
+    if not expirations:
+        try:
+            expirations = _nasdaq_expirations(_nasdaq_chain_rows(symbol))
+        except Exception:
+            expirations = []
 
     if not expirations:
         raise ConnectionError(
-            f"Yahoo Finance devolvió el precio de '{symbol}' pero bloqueó el endpoint de "
-            "vencimientos de opciones (habitual en Streamlit Cloud, IP compartida en EE.UU.). "
-            "Verifica que requirements.txt use yfinance>=1.7.0 y curl_cffi>=0.17, o usa el "
-            "modo contingencia con datos manuales."
+            f"Ni Yahoo Finance ni Nasdaq devolvieron vencimientos para '{symbol}'. "
+            "Streamlit Cloud corre en EE.UU. y Yahoo suele bloquear su IP compartida. "
+            "Usa el modo contingencia con datos manuales."
         )
 
     return {
@@ -172,14 +317,34 @@ def _fetch_option_chain_with_retry(symbol: str, expiration: str, attempts: int =
 
 
 @st.cache_data(ttl=DATA_TTL, show_spinner=False)
-def fetch_equity_option_chain(ticker_symbol: str, expiration: str, option_type: str = "call"):
-    """Descarga y limpia la cadena de opciones real para una fecha de vencimiento en Yahoo Finance."""
+def fetch_equity_option_chain(
+    ticker_symbol: str,
+    expiration: str,
+    option_type: str = "call",
+    spot_hint: float = None,
+    div_yield_hint: float = 0.0,
+):
+    """
+    Descarga y limpia la cadena real para un vencimiento.
+    Intenta Yahoo Finance y, si su IP está bloqueada, usa Nasdaq (API pública).
+    """
     symbol = ticker_symbol.strip().upper()
-    chain = _fetch_option_chain_with_retry(symbol, expiration)
-    df_raw = chain.calls.copy() if option_type.lower() == "call" else chain.puts.copy()
 
-    if df_raw is None or df_raw.empty:
-        raise ValueError("Cadena de opciones vacía para el vencimiento seleccionado.")
+    try:
+        chain = _fetch_option_chain_with_retry(symbol, expiration)
+        df_raw = chain.calls.copy() if option_type.lower() == "call" else chain.puts.copy()
+        if df_raw is None or df_raw.empty:
+            raise ValueError("Cadena vacía en Yahoo Finance.")
+    except Exception:
+        # Respaldo real desde Nasdaq (servidores en EE.UU., sin API key)
+        df_nasdaq = _nasdaq_chain_dataframe(
+            _nasdaq_chain_rows(symbol), expiration, option_type, spot_hint, div_yield_hint
+        )
+        if df_nasdaq.empty:
+            raise ValueError("Cadena de opciones vacía para el vencimiento seleccionado.")
+        exp_dt = datetime.strptime(expiration, "%Y-%m-%d").date()
+        days_to_exp = max((exp_dt - datetime.now(timezone.utc).date()).days, 1)
+        return df_nasdaq, days_to_exp, days_to_exp / 365.0
 
     for col in ["bid", "ask", "lastPrice", "impliedVolatility", "volume", "openInterest"]:
         if col not in df_raw.columns:
@@ -221,15 +386,19 @@ def fetch_equity_option_chain(ticker_symbol: str, expiration: str, option_type: 
     df_clean = df_clean[df_clean["market_price"] > 0].sort_values("strike").reset_index(drop=True)
 
     if df_clean.empty:
-        raise ValueError(
-            "La cadena existe pero ningún strike tiene precio de mercado válido en este vencimiento."
+        df_nasdaq = _nasdaq_chain_dataframe(
+            _nasdaq_chain_rows(symbol), expiration, option_type, spot_hint, div_yield_hint
         )
+        if df_nasdaq.empty:
+            raise ValueError(
+                "La cadena existe pero ningún strike tiene precio de mercado válido en este vencimiento."
+            )
+        return df_nasdaq, days_to_exp, T_years
 
     return df_clean, days_to_exp, T_years
 
 
-@st.cache_data(ttl=120, show_spinner=False)
-def fetch_crypto_deribit_data(currency: str = "BTC"):
+def _fetch_crypto_deribit_direct(currency: str = "BTC"):
     """
     Conecta en tiempo real con la API pública v2 de Deribit (sin API Key) para obtener:
       - Índice Spot USD en vivo (btc_usd / eth_usd)
@@ -381,6 +550,107 @@ def fetch_crypto_deribit_data(currency: str = "BTC"):
         "chains_df": df_all,
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
+
+
+def _fetch_crypto_aggregated(currency: str):
+    """
+    Respaldo real cuando Deribit bloquea la IP del servidor (EE.UU.).
+    MM Flow recolecta el libro público de Deribit desde sus propios servidores
+    y lo expone sin API key, así que Streamlit Cloud sí puede consumirlo.
+    """
+    curr = currency.strip().upper()
+    resp = requests.get(
+        MMFLOW_CHAIN_URL,
+        params={"underlying": curr},
+        headers={"User-Agent": "QuantOptionsExecutiveSuite/2.0"},
+        timeout=25,
+    )
+    resp.raise_for_status()
+    items = resp.json().get("data") or []
+    if not items:
+        raise ValueError(f"El agregador no devolvió opciones de {curr}.")
+
+    today = datetime.now(timezone.utc).date()
+    spot_usd = 0.0
+    iv_sample = []
+    records = []
+
+    for item in items:
+        inst = str(item.get("instrument") or "")
+        parts = inst.split("-")
+        if len(parts) != 4:
+            continue
+        _, exp_raw, strike_raw, flag = parts
+        try:
+            exp_date = datetime.strptime(exp_raw, "%d%b%y").date()
+            strike = float(strike_raw)
+        except ValueError:
+            continue
+
+        days_left = (exp_date - today).days
+        if days_left < 1:
+            continue
+
+        spot_usd = float(item.get("underlyingPrice") or 0.0) or spot_usd
+        mark_coin = float(item.get("markPrice") or 0.0)
+        mark_usd = mark_coin * spot_usd
+        if mark_usd <= 0:
+            continue
+
+        mark_iv = float(item.get("markIv") or 0.0)
+        if mark_iv > 0:
+            iv_sample.append(mark_iv / 100.0)
+
+        records.append(
+            {
+                "contractSymbol": inst,
+                "expiration": exp_date.strftime("%Y-%m-%d"),
+                "days_to_exp": days_left,
+                "T_years": days_left / 365.0,
+                "option_type": "call" if flag.upper() == "C" else "put",
+                "strike": strike,
+                "bid": mark_usd,
+                "ask": mark_usd,
+                "last": mark_usd,
+                "market_price": mark_usd,
+                "market_price_coin": mark_coin,
+                "iv": mark_iv / 100.0 if mark_iv > 0 else 0.0,
+                "volume": float(item.get("volume24h") or 0.0),
+                "open_interest": float(item.get("oi") or 0.0),
+                "spread_pct": 0.0,
+            }
+        )
+
+    if not records or spot_usd <= 0:
+        raise ValueError(f"No se encontraron contratos válidos de {curr} en el agregador.")
+
+    return {
+        "symbol": f"{curr}-USD",
+        "currency": curr,
+        "name": f"{'Bitcoin' if curr == 'BTC' else 'Ethereum'} Options (Deribit Live vía agregador)",
+        "spot": spot_usd,
+        "hv": float(np.median(iv_sample)) if iv_sample else 0.55,
+        "div_yield": 0.0,
+        "expirations": sorted({row["expiration"] for row in records}),
+        "chains_df": pd.DataFrame(records),
+        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def fetch_crypto_deribit_data(currency: str = "BTC"):
+    """Deribit directo; si la IP está bloqueada, usa el agregador público (datos reales)."""
+    try:
+        return _fetch_crypto_deribit_direct(currency)
+    except Exception as direct_exc:
+        try:
+            return _fetch_crypto_aggregated(currency)
+        except Exception as agg_exc:
+            raise ConnectionError(
+                "No se pudo obtener el libro de opciones cripto ni desde Deribit "
+                f"({_describe_provider_error('Deribit', direct_exc)}) ni desde el agregador "
+                f"({_describe_provider_error('Agregador', agg_exc)})."
+            ) from agg_exc
 
 
 def get_fallback_snapshot(asset_class: str = "equity"):

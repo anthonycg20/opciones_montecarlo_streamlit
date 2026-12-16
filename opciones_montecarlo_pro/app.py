@@ -95,7 +95,11 @@ with st.sidebar:
                     index=min(2, len(eq_meta["expirations"]) - 1),
                 )
                 df_chain, days_to_exp, T_live = fetch_equity_option_chain(
-                    ticker_input, selected_exp, option_type=opt_type_clean
+                    ticker_input,
+                    selected_exp,
+                    option_type=opt_type_clean,
+                    spot_hint=eq_meta["spot"],
+                    div_yield_hint=eq_meta["div_yield"],
                 )
 
             S0 = eq_meta["spot"]
@@ -202,14 +206,13 @@ with st.sidebar:
     if not live_connected:
         if is_crypto:
             cause_hint = (
-                "Deribit restringe el acceso desde Estados Unidos y Streamlit Cloud aloja las apps "
-                "en EE.UU., por lo que el libro de opciones no es alcanzable desde aquí."
+                "Deribit y el agregador de respaldo no respondieron desde esta IP "
+                "(Deribit restringe EE.UU., donde corre Streamlit Cloud)."
             )
         else:
             cause_hint = (
-                "Yahoo Finance bloqueó el endpoint de vencimientos de opciones desde la IP compartida "
-                "de Streamlit Cloud (los precios de la acción sí pueden estar disponibles). "
-                "Verifica que `requirements.txt` use `yfinance>=1.7.0` y `curl_cffi>=0.17`."
+                "Ni Yahoo Finance ni Nasdaq devolvieron la cadena de opciones desde esta IP. "
+                "Yahoo bloquea las IPs compartidas de Streamlit Cloud; revisa el detalle técnico."
             )
         st.warning(
             f"**Modo demostración activado.** {cause_hint} "

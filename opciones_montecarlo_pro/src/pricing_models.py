@@ -1,6 +1,7 @@
 import numpy as np
 import pandas as pd
 from scipy.stats import norm
+from scipy.optimize import brentq
 
 
 def black_scholes_price(S, K, tau, r, sigma, q=0.0, option_type="call"):
@@ -37,6 +38,44 @@ def black_scholes_price(S, K, tau, r, sigma, q=0.0, option_type="call"):
     res = np.where(tau_arr <= 1e-10, payoff_expiry, bs_val)
     res = np.where(S_arr <= 1e-10, boundary_zero_s, res)
     return res
+
+
+def implied_volatility_from_price(price, S, K, T, r, q=0.0, option_type="call"):
+    """
+    Invierte Black-Scholes para obtener la volatilidad implícita de una prima
+    cotizada. Devuelve 0.0 si el precio es inválido o no hay solución.
+    """
+    try:
+        price = float(price)
+        S = float(S)
+        K = float(K)
+        T = float(T)
+    except (TypeError, ValueError):
+        return 0.0
+
+    if price <= 0 or S <= 0 or K <= 0 or T <= 0:
+        return 0.0
+
+    disc_r = np.exp(-r * T)
+    disc_q = np.exp(-q * T)
+    intrinsic = (
+        max(S * disc_q - K * disc_r, 0.0)
+        if option_type.lower() == "call"
+        else max(K * disc_r - S * disc_q, 0.0)
+    )
+    if price <= intrinsic + 1e-9:
+        return 0.0
+
+    def error(sigma):
+        model = float(
+            black_scholes_price(S, K, T, r, sigma, q=q, option_type=option_type)
+        )
+        return model - price
+
+    try:
+        return float(brentq(error, 1e-4, 5.0, xtol=1e-7, maxiter=100))
+    except (ValueError, RuntimeError):
+        return 0.0
 
 
 def black_scholes_greeks(S0, K, T, r, sigma, q=0.0, calendar_days=365.0):
