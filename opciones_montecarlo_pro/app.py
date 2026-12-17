@@ -64,11 +64,45 @@ with st.sidebar:
         option_side = "CALL"
     opt_type_clean = option_side.lower()
 
+    is_crypto = "Criptoactivos" in market_segment
+    # Periodo de tiempo usado para calcular la volatilidad histórica del subyacente.
+    VOL_PERIOD_OPTIONS = {
+        "Acciones/ETFs": [
+            ("1 mes", "1mo", 21),
+            ("3 meses", "3mo", 63),
+            ("6 meses", "6mo", 126),
+            ("1 año", "1y", 252),
+            ("2 años", "2y", 504),
+            ("5 años", "5y", 1260),
+        ],
+        "Cripto": [
+            ("1 mes", None, 30),
+            ("3 meses", None, 90),
+            ("6 meses", None, 180),
+            ("1 año", None, 365),
+            ("2 años", None, 730),
+            ("5 años", None, 1825),
+        ],
+    }
+    vol_period_table = VOL_PERIOD_OPTIONS["Cripto" if is_crypto else "Acciones/ETFs"]
+    vol_period_labels = [row[0] for row in vol_period_table]
+    vol_period_label = st.selectbox(
+        "Periodo para la Volatilidad Histórica:",
+        options=vol_period_labels,
+        index=3,
+        help=(
+            "Ventana histórica usada para calcular la volatilidad realizada del activo. "
+            "Ventanas cortas reaccionan más al mercado reciente; ventanas largas son más estables."
+        ),
+    )
+    selected_vol_row = next(row for row in vol_period_table if row[0] == vol_period_label)
+    hist_period = selected_vol_row[1]
+    hv_days = selected_vol_row[2]
+
     st.divider()
 
     live_connected = True
     error_feed_msg = None
-    is_crypto = "Criptoactivos" in market_segment
     # Acciones/ETFs: 252 sesiones hábiles. Cripto: 365 días (mercado 24/7).
     calendar_days = 365.0 if is_crypto else 252.0
 
@@ -88,7 +122,9 @@ with st.sidebar:
 
         try:
             with st.spinner(f"Conectando con mercado de opciones ({ticker_input})..."):
-                eq_meta = fetch_equity_spot_and_expirations(ticker_input)
+                eq_meta = fetch_equity_spot_and_expirations(
+                    ticker_input, hist_period=hist_period, hv_days=hv_days
+                )
                 selected_exp = st.selectbox(
                     "Fecha de Vencimiento Oficial:",
                     options=eq_meta["expirations"],
@@ -104,6 +140,7 @@ with st.sidebar:
 
             S0 = eq_meta["spot"]
             hv_live = eq_meta["hv"]
+            hv_period_note = vol_period_label
             div_yield = eq_meta["div_yield"]
             asset_title = f"{eq_meta['name']} ({eq_meta['symbol']})"
             feed_timestamp = eq_meta["timestamp"]
@@ -148,10 +185,11 @@ with st.sidebar:
 
         try:
             with st.spinner(f"Consultando libro de órdenes en vivo de Deribit ({crypto_curr})..."):
-                cr_data = fetch_crypto_deribit_data(crypto_curr)
+                cr_data = fetch_crypto_deribit_data(crypto_curr, hv_days=hv_days)
 
             S0 = cr_data["spot"]
             hv_live = cr_data["hv"]
+            hv_period_note = vol_period_label
             div_yield = 0.0
             asset_title = cr_data["name"]
             feed_timestamp = cr_data["timestamp"]
@@ -227,6 +265,7 @@ with st.sidebar:
         days_to_exp = st.slider("Días al vencimiento", 5, 365, int(snap["days_to_exp"]))
         T_live = days_to_exp / 365.0
         hv_live = snap["hv"]
+        hv_period_note = "Snapshot demo"
         iv_market = snap["hv"]
         div_yield = 0.0
         selected_exp = "Snapshot-Demo"
@@ -246,12 +285,12 @@ with st.sidebar:
     vol_source = st.radio(
         "Fuente de Volatilidad (σ) para Precio Justo:",
         options=[
-            f"Histórica Realizada ({hv_live * 100:.2f}%)",
+            f"Histórica Realizada ({hv_live * 100:.2f}% · {hv_period_note})",
             f"Implícita del Contrato ({iv_market * 100:.2f}%)",
             "Personalizada (Escenario de Estrés)",
         ],
         index=0,
-        help="Usar la Volatilidad Histórica Realizada permite detectar si la prima actual del mercado está cara (sobrevaluada) o barata (subvaluada) respecto al comportamiento estadístico real del activo.",
+        help="La volatilidad histórica realizada se calcula sobre el periodo seleccionado en la barra lateral. Permite detectar si la prima actual del mercado está cara (sobrevaluada) o barata (subvaluada) respecto al comportamiento estadístico real del activo.",
     )
 
     if "Histórica" in vol_source:
@@ -322,7 +361,7 @@ st.markdown(
         <div class="ribbon-item"><span class="lbl">Contrato Seleccionado</span><span class="val">{contract_symbol}</span></div>
         <div class="ribbon-item"><span class="lbl">Spot en Vivo (S₀)</span><span class="val">${S0:,.2f}</span></div>
         <div class="ribbon-item"><span class="lbl">Strike (K) / Días</span><span class="val">${K:,.2f} ({days_to_exp}d)</span></div>
-        <div class="ribbon-item"><span class="lbl">IV Mercado vs. HV Real</span><span class="val">{iv_market*100:.2f}% / {hv_live*100:.2f}%</span></div>
+        <div class="ribbon-item"><span class="lbl">IV Mercado vs. HV Real ({hv_period_note})</span><span class="val">{iv_market*100:.2f}% / {hv_live*100:.2f}%</span></div>
         <div class="ribbon-item"><span class="lbl">Interés Abierto / Vol</span><span class="val">{open_interest:,} / {volume_contract:,}</span></div>
         <div class="ribbon-item"><span class="lbl">Fuente de Datos</span><span class="val">{feed_source} ({feed_timestamp})</span></div>
     </div>

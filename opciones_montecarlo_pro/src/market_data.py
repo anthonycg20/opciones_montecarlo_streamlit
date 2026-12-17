@@ -234,10 +234,11 @@ def _discover_expirations_from_option_chain(
 
 
 @st.cache_data(ttl=DATA_TTL, show_spinner=False)
-def fetch_equity_spot_and_expirations(ticker_symbol: str):
+def fetch_equity_spot_and_expirations(ticker_symbol: str, hist_period: str = "1y", hv_days: int = 252):
     """
-    Obtiene el precio spot actual, volatilidad histórica anualizada (252 días),
-    rendimiento por dividendos y fechas de vencimiento disponibles en Yahoo Finance.
+    Obtiene el precio spot actual, volatilidad histórica anualizada sobre la
+    ventana `hist_period` (252 sesiones hábiles por año), rendimiento por
+    dividendos y fechas de vencimiento disponibles en Yahoo Finance.
 
     Los precios y los vencimientos se consultan por separado: en Streamlit Cloud
     el endpoint de precios suele funcionar aunque el de opciones esté limitado.
@@ -247,7 +248,7 @@ def fetch_equity_spot_and_expirations(ticker_symbol: str):
 
     # 1. Precio e histórico (endpoint /v8/chart, normalmente accesible)
     try:
-        hist = tk.history(period="1y", auto_adjust=True)
+        hist = tk.history(period=hist_period, auto_adjust=True)
     except Exception as exc:
         raise ConnectionError(
             _describe_provider_error(f"Yahoo Finance no devolvió precios para '{symbol}'", exc)
@@ -259,6 +260,7 @@ def fetch_equity_spot_and_expirations(ticker_symbol: str):
     spot = float(hist["Close"].iloc[-1])
     log_rets = np.log(hist["Close"] / hist["Close"].shift(1)).dropna()
     hv_annual = float(log_rets.std() * np.sqrt(252)) if len(log_rets) > 10 else 0.25
+    hv_observations = int(len(log_rets))
 
     # 2. Dividendos / nombre (información complementaria, nunca bloquea la app)
     div_yield = 0.0
@@ -295,6 +297,9 @@ def fetch_equity_spot_and_expirations(ticker_symbol: str):
         "name": company_name,
         "spot": spot,
         "hv": hv_annual,
+        "hv_observations": hv_observations,
+        "hv_days": hv_days,
+        "hv_period": hist_period,
         "div_yield": div_yield,
         "expirations": expirations,
         "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -398,11 +403,48 @@ def fetch_equity_option_chain(
     return df_clean, days_to_exp, T_years
 
 
-def _fetch_crypto_deribit_direct(currency: str = "BTC"):
+def _crypto_hv_from_public_history(currency: str, days: int = 365) -> float:
+    """
+    Volatilidad histórica anualizada de cripto sobre `days` días naturales
+    usando velas públicas de Kraken (accesible desde EE.UU., sin API key).
+    Para ventanas mayores a 1 año usa velas semanales para cubrir todo el periodo.
+    """
+    curr = currency.strip().upper()
+    pair = {"BTC": "XBTUSD", "ETH": "ETHUSD"}.get(curr, f"{curr}USD")
+    interval = 1440 if days <= 365 else 10080
+    periods_per_year = 365.0 if interval == 1440 else 52.0
+
+    resp = requests.get(
+        "https://api.kraken.com/0/public/OHLC",
+        params={"pair": pair, "interval": interval},
+        headers={"User-Agent": "QuantOptionsExecutiveSuite/2.0"},
+        timeout=20,
+    )
+    resp.raise_for_status()
+    result = resp.json().get("result") or {}
+    rows = next(
+        (v for k, v in result.items() if k != "last" and isinstance(v, list)),
+        [],
+    )
+    if len(rows) < 12:
+        raise ValueError(f"Kraken devolvió historial insuficiente para {curr}.")
+
+    times = np.array([float(r[0]) for r in rows])
+    closes = np.array([float(r[4]) for r in rows])
+    cutoff = time.time() - days * 86400.0
+    mask = times >= cutoff
+    if int(mask.sum()) >= 12:
+        closes = closes[mask]
+
+    log_rets = np.diff(np.log(closes))
+    return float(np.std(log_rets, ddof=1) * np.sqrt(periods_per_year))
+
+
+def _fetch_crypto_deribit_direct(currency: str = "BTC", hv_days: int = 365):
     """
     Conecta en tiempo real con la API pública v2 de Deribit (sin API Key) para obtener:
       - Índice Spot USD en vivo (btc_usd / eth_usd)
-      - Volatilidad histórica anualizada (365 días, mercado 24/7)
+      - Volatilidad histórica anualizada sobre `hv_days` (365 días, mercado 24/7)
       - Libro completo de opciones activas convertido a USD y moneda nativa
 
     Nota: Deribit prohíbe el acceso desde Estados Unidos; Streamlit Community Cloud
@@ -434,21 +476,30 @@ def _fetch_crypto_deribit_direct(currency: str = "BTC"):
 
     spot_usd = float(r_idx.json()["result"]["index_price"])
 
-    # 2. Volatilidad Histórica (365 días) desde Deribit
-    hv_annual = 0.55
+    # 2. Volatilidad Histórica sobre la ventana elegida
+    hv_annual = None
+    hv_source = "Kraken OHLC (histórico público)"
     try:
-        r_hv = requests.get(
-            f"{DERIBIT_BASE_URL}/get_historical_volatility",
-            params={"currency": curr},
-            headers=headers,
-            timeout=10,
-        )
-        if r_hv.ok:
-            hv_series = r_hv.json().get("result", [])
-            if hv_series:
-                hv_annual = float(hv_series[-1][1]) / 100.0
+        hv_annual = _crypto_hv_from_public_history(curr, hv_days)
     except Exception:
-        pass
+        hv_annual = None
+    if hv_annual is None:
+        # Respaldo: serie HV de Deribit (ventana fija de la exchange)
+        hv_annual = 0.55
+        hv_source = "Deribit (HV de exchange)"
+        try:
+            r_hv = requests.get(
+                f"{DERIBIT_BASE_URL}/get_historical_volatility",
+                params={"currency": curr},
+                headers=headers,
+                timeout=10,
+            )
+            if r_hv.ok:
+                hv_series = r_hv.json().get("result", [])
+                if hv_series:
+                    hv_annual = float(hv_series[-1][1]) / 100.0
+        except Exception:
+            pass
 
     # 3. Cadena completa de opciones cotizadas en Deribit
     try:
@@ -545,6 +596,8 @@ def _fetch_crypto_deribit_direct(currency: str = "BTC"):
         "name": f"{'Bitcoin' if curr == 'BTC' else 'Ethereum'} Options (Deribit Live)",
         "spot": spot_usd,
         "hv": hv_annual,
+        "hv_days": hv_days,
+        "hv_source": hv_source,
         "div_yield": 0.0,
         "expirations": expirations,
         "chains_df": df_all,
@@ -552,7 +605,7 @@ def _fetch_crypto_deribit_direct(currency: str = "BTC"):
     }
 
 
-def _fetch_crypto_aggregated(currency: str):
+def _fetch_crypto_aggregated(currency: str, hv_days: int = 365):
     """
     Respaldo real cuando Deribit bloquea la IP del servidor (EE.UU.).
     MM Flow recolecta el libro público de Deribit desde sus propios servidores
@@ -624,12 +677,21 @@ def _fetch_crypto_aggregated(currency: str):
     if not records or spot_usd <= 0:
         raise ValueError(f"No se encontraron contratos válidos de {curr} en el agregador.")
 
+    try:
+        hv_agg = _crypto_hv_from_public_history(curr, hv_days)
+        hv_src = "Kraken OHLC (histórico público)"
+    except Exception:
+        hv_agg = float(np.median(iv_sample)) if iv_sample else 0.55
+        hv_src = "IV mediana del libro (agregador)"
+
     return {
         "symbol": f"{curr}-USD",
         "currency": curr,
         "name": f"{'Bitcoin' if curr == 'BTC' else 'Ethereum'} Options (Deribit Live vía agregador)",
         "spot": spot_usd,
-        "hv": float(np.median(iv_sample)) if iv_sample else 0.55,
+        "hv": hv_agg,
+        "hv_days": hv_days,
+        "hv_source": hv_src,
         "div_yield": 0.0,
         "expirations": sorted({row["expiration"] for row in records}),
         "chains_df": pd.DataFrame(records),
@@ -638,13 +700,13 @@ def _fetch_crypto_aggregated(currency: str):
 
 
 @st.cache_data(ttl=120, show_spinner=False)
-def fetch_crypto_deribit_data(currency: str = "BTC"):
+def fetch_crypto_deribit_data(currency: str = "BTC", hv_days: int = 365):
     """Deribit directo; si la IP está bloqueada, usa el agregador público (datos reales)."""
     try:
-        return _fetch_crypto_deribit_direct(currency)
+        return _fetch_crypto_deribit_direct(currency, hv_days=hv_days)
     except Exception as direct_exc:
         try:
-            return _fetch_crypto_aggregated(currency)
+            return _fetch_crypto_aggregated(currency, hv_days=hv_days)
         except Exception as agg_exc:
             raise ConnectionError(
                 "No se pudo obtener el libro de opciones cripto ni desde Deribit "
